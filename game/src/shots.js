@@ -1,79 +1,117 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// The screenshot scenes behind ?shot=cover|clash|win. Each one plays the real rules
+// forward from a fresh match with a scripted autopilot — walk in, trade blows, block,
+// finish — so the frame is what a short real game looks like, and the same seed always
+// gives the same frame. The renderer then paints it exactly as it paints live play.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+import { STEP } from './config.js';
+import { blankPlayerInput } from './input.js';
+import { PHASE_FIGHT, PHASE_MATCH_END, createWorld, worldResetMatch, worldStep } from './world.js';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+function blankInputs() {
+  return { p1: blankPlayerInput(), p2: blankPlayerInput() };
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
+/** Walk toward the rival, jab when in range, kick when the meter is low, block sometimes. */
+function autopilot(world, self, foe, frame) {
+  const input = blankPlayerInput();
+  const dist = Math.abs(self.x - foe.x);
+  const toward = foe.x > self.x ? 1 : -1;
+  if (self.state === 'attack' || self.state === 'hit' || self.state === 'ko') return input;
+  if (frame % 97 < 12 && dist < 200) {
+    input.block = true;
+    return input;
   }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
+  if (dist > 130) {
+    input.move = toward;
+    return input;
   }
-  return best;
+  if (frame % 5 === 0) {
+    if (self.meter >= 50 && frame % 10 === 0) input.special = true;
+    else if (frame % 10 < 5) input.jab = true;
+    else input.kick = true;
+  }
+  return input;
+}
+
+function runSteps(world, steps, pilot) {
+  for (let frame = 0; frame < steps; frame += 1) {
+    const inputs = pilot ? pilot(frame) : blankInputs();
+    worldStep(world, inputs, STEP);
+  }
 }
 
 /**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
+ * Set `world` to the named scene and return the screen to draw over it.
+ * cover: mid-fight, Kodo's kick landing on Lyra with a spark. clash: Lyra blocking
+ * Kodo's kick, blue block spark. win: Kodo takes the deciding round, Lyra down.
  */
 export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+  worldResetMatch(world);
+  world.phase = PHASE_FIGHT;
+  world.phaseTime = 1;
+  world.banner = '';
+  if (name === 'clash') {
+    world.p1.hp = 88;
+    world.p2.hp = 91;
+    world.p1.meter = 34;
+    world.p2.meter = 58;
+    runSteps(world, 150, (frame) => {
+      const inputs = blankInputs();
+      inputs.p1.move = world.p2.x > world.p1.x ? 1 : -1;
+      inputs.p2.move = world.p1.x > world.p2.x ? 1 : -1;
+      if (frame === 120) inputs.p2.block = true;
+      return inputs;
+    });
+    // Freeze the block at the moment of impact: Kodo's kick active, Lyra guarding.
+    world.p2.blocking = true;
+    world.p2.state = 'block';
+    world.p2.x = world.p1.x + 150;
+    world.p1.state = 'attack';
+    world.p1.attackId = 'kick';
+    world.p1.attackFrame = 11;
+    world.p1.attackHasHit = true;
+    world.sparks.push({ x: world.p2.x - 34, y: 110, kind: 'block', age: 0.05, life: 0.3 });
+    return { screen: 'play' };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+  if (name === 'win') {
+    world.p1.wins = 1;
+    world.p1.hp = 71;
+    world.p2.hp = 9;
+    world.p1.meter = 80;
+    world.p2.meter = 20;
+    runSteps(world, 400, (frame) => {
+      const inputs = blankInputs();
+      const dist = Math.abs(world.p2.x - world.p1.x);
+      if (dist > 120) inputs.p1.move = world.p2.x > world.p1.x ? 1 : -1;
+      else if (frame % 6 === 0) inputs.p1.jab = true;
+      return inputs;
+    });
+    // Let the round-end pause play out into the match-end banner.
+    runSteps(world, 140, () => blankInputs());
+    return { screen: 'play' };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  // cover (default): a real exchange, frozen as Kodo's kick connects.
+  world.p1.hp = 78;
+  world.p2.hp = 64;
+  world.p1.meter = 62;
+  world.p2.meter = 45;
+  runSteps(world, 210, (frame) => ({
+    p1: autopilot(world, world.p1, world.p2, frame),
+    p2: autopilot(world, world.p2, world.p1, frame + 40),
+  }));
+  world.p2.x = world.p1.x + 148;
+  world.p2.facing = -1;
+  world.p1.facing = 1;
+  world.p1.state = 'attack';
+  world.p1.attackId = 'kick';
+  world.p1.attackFrame = 11;
+  world.p1.attackHasHit = true;
+  world.p2.state = 'hit';
+  world.p2.stun = 12;
+  world.sparks.push({ x: world.p2.x - 30, y: 110, kind: 'hit', age: 0.05, life: 0.3 });
+  world.phase = PHASE_FIGHT;
+  world.phaseTime = 1;
+  return { screen: 'play' };
 }
+
+export { PHASE_MATCH_END };

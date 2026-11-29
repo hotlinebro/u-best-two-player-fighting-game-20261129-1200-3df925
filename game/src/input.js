@@ -1,53 +1,95 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// Keyboard and mouse input for both players, plus the on-screen buttons the mouse
+// uses. Player 1: A/D move, W jump, S block, F jab, G kick, H special. Player 2:
+// arrows move/jump/block, J jab, K kick, L special. Clicking the left half of the
+// arena throws Player 1's jab, the right half Player 2's. Enter/Space confirms.
 
 export const ACTION_CONFIRM = 1;
 export const ACTION_PAUSE = 2;
 
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+const P1_KEYS = {
+  left: ['KeyA'],
+  right: ['KeyD'],
+  jump: ['KeyW'],
+  block: ['KeyS'],
+  jab: ['KeyF'],
+  kick: ['KeyG'],
+  special: ['KeyH'],
+};
 
-export function createInput(target) {
-  let left = false;
-  let right = false;
+const P2_KEYS = {
+  left: ['ArrowLeft'],
+  right: ['ArrowRight'],
+  jump: ['ArrowUp'],
+  block: ['ArrowDown'],
+  jab: ['KeyJ'],
+  kick: ['KeyK'],
+  special: ['KeyL'],
+};
+
+/** Fresh per-player input: held directions plus edge-triggered presses consumed each step. */
+export function blankPlayerInput() {
+  return { move: 0, jump: false, block: false, jab: false, kick: false, special: false };
+}
+
+export function createInput(canvas) {
+  const held = new Set();
+  const pressed = new Set();
   let actions = 0;
+  let mouseJab = { p1: false, p2: false };
 
-  window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
-  });
-  target.addEventListener('pointerdown', () => {
+  function keyDown(event) {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(event.code)) event.preventDefault();
+    if (!event.repeat) pressed.add(event.code);
+    held.add(event.code);
+    if (event.code === 'Enter' || event.code === 'Space') actions |= ACTION_CONFIRM;
+    if (event.code === 'KeyP' || event.code === 'Escape') actions |= ACTION_PAUSE;
+  }
+
+  function keyUp(event) {
+    held.delete(event.code);
+  }
+
+  function mouseDown(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    if (x < 0.5) mouseJab.p1 = true;
+    else mouseJab.p2 = true;
     actions |= ACTION_CONFIRM;
-  });
+  }
+
+  window.addEventListener('keydown', keyDown);
+  window.addEventListener('keyup', keyUp);
+  canvas.addEventListener('pointerdown', mouseDown);
+
+  function readPlayer(keys) {
+    const input = blankPlayerInput();
+    const left = keys.left.some((c) => held.has(c));
+    const right = keys.right.some((c) => held.has(c));
+    input.move = (right ? 1 : 0) - (left ? 1 : 0);
+    input.jump = keys.jump.some((c) => pressed.has(c));
+    input.block = keys.block.some((c) => held.has(c));
+    input.jab = keys.jab.some((c) => pressed.has(c));
+    input.kick = keys.kick.some((c) => pressed.has(c));
+    input.special = keys.special.some((c) => pressed.has(c));
+    return input;
+  }
 
   return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
+    /** Read both players' inputs for this step and clear the edge-triggered presses. */
+    takeStepInputs() {
+      const p1 = readPlayer(P1_KEYS);
+      const p2 = readPlayer(P2_KEYS);
+      if (mouseJab.p1) p1.jab = true;
+      if (mouseJab.p2) p2.jab = true;
+      mouseJab = { p1: false, p2: false };
+      pressed.clear();
+      return { p1, p2 };
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
+    /** Confirm/pause actions pressed since the last read. */
     takeActions() {
-      const taken = actions;
+      const value = actions;
       actions = 0;
-      return taken;
+      return value;
     },
   };
 }
